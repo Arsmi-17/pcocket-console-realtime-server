@@ -21,7 +21,7 @@ const server = http.createServer((req, res) => {
     // simply never changed screen. Cost a full debugging session. A capability absent from this
     // list is how an old server truthfully answers "no", without the old server needing to know
     // the question.
-    res.end(JSON.stringify({ ok: true, capabilities: ["pocket_state"] }));
+    res.end(JSON.stringify({ ok: true, capabilities: ["pocket_state", "pocket_signal", "pocket_game"] }));
     return;
   }
   res.writeHead(404);
@@ -167,6 +167,7 @@ function notifyControllerSlotUpdated(session, slot, player) {
     // Sent here too, not only on join: this fires when compaction renumbered a seat, and the
     // phone's screen has just been carried to a new slot number.
     state: effectiveControllerState(session, slot),
+    game: session.game,
     players: sessionPlayersPayload(session),
   });
 }
@@ -271,6 +272,51 @@ function handleHostControllerState(socket, msg) {
   if (player) safeSend(sockets.get(player.socketId)?.ws, frame);
 }
 
+/** The host naming the game on its screen, or null when it left one. Told to every phone. */
+function handleHostGame(socket, msg) {
+  const session = pocketSessions.get(String(msg.platformSessionId || ""));
+  if (!session) return sendError(socket.ws, "session_not_found", "Game session is not available.");
+  if (session.hostSocketId !== socket.id) return sendError(socket.ws, "not_host", "Only the host may name the game.");
+
+  const text = (value) => String(value ?? "").trim().slice(0, 200);
+  const game = { id: text(msg.game?.id), slug: text(msg.game?.slug), title: text(msg.game?.title), maxPlayers: null };
+  const seats = Math.trunc(Number(msg.game?.maxPlayers));
+  if (seats >= 1) game.maxPlayers = Math.min(16, seats);
+
+  const next = game.id || game.slug ? game : null;
+  // A screen belongs to the game that asked for it.
+  if (next?.id !== session.game?.id || next?.slug !== session.game?.slug) {
+    session.controllerState = null;
+    session.seatStates.clear();
+  }
+  session.game = next;
+  for (const player of session.players.values()) safeSend(sockets.get(player.socketId)?.ws, { type: "pocket_game", game: next });
+}
+
+const MAX_SIGNAL_LENGTH = 16_384;
+
+/**
+ * Passes a small message between the game screen and one phone without reading it: the handshake
+ * for a direct connection, and vibration. Nothing is kept, unlike controller state.
+ */
+function handleHostSignal(socket, msg) {
+  const session = pocketSessions.get(String(msg.platformSessionId || ""));
+  if (!session) return sendError(socket.ws, "session_not_found", "Game session is not available.");
+  if (session.hostSocketId !== socket.id) return sendError(socket.ws, "not_host", "Only the host may signal a controller.");
+  const data = msg.data ?? null;
+  if (JSON.stringify(data).length > MAX_SIGNAL_LENGTH) return sendError(socket.ws, "signal_too_large", "Signal exceeds 16KB.");
+  const player = session.players.get(Number(msg.slot));
+  if (player) safeSend(sockets.get(player.socketId)?.ws, { type: "pocket_signal", data });
+}
+
+function handleControllerSignal(socket, msg) {
+  const session = socket.controller && pocketSessions.get(socket.controller.platformSessionId);
+  if (!session) return sendError(socket.ws, "not_joined", "Controller has not joined a session.");
+  const data = msg.data ?? null;
+  if (JSON.stringify(data).length > MAX_SIGNAL_LENGTH) return sendError(socket.ws, "signal_too_large", "Signal exceeds 16KB.");
+  safeSend(sockets.get(session.hostSocketId)?.ws, { type: "pocket_signal", playerSlot: socket.controller.slot, data });
+}
+
 function removeControllerFromSession(session, slot) {
   const player = session.players.get(slot);
   if (!player) return;
@@ -337,6 +383,8 @@ function handleHostRegister(socket, msg) {
     // no player object then to hang it on, and replay has to deliver it when they arrive.
     controllerState: null,
     seatStates: new Map(),
+    // The game on the big screen, so every phone can open its controller. Null while browsing.
+    game: null,
     createdAt: now(),
   };
 
@@ -426,6 +474,7 @@ function handleControllerJoin(socket, msg) {
     // learns its screen in the same frame that tells it which seat it took, so there is no window
     // where it is joined but showing the wrong screen.
     state: effectiveControllerState(session, slot),
+    game: session.game,
   });
   safeSend(sockets.get(session.hostSocketId)?.ws, {
     type: "pocket_player_joined",
@@ -466,6 +515,7 @@ function handleControllerReconnect(socket, msg) {
     // The reason retention exists: a player who reloaded mid-round comes back to the screen they
     // were on, not to the controller's default.
     state: effectiveControllerState(session, token.slot),
+    game: session.game,
   });
   safeSend(sockets.get(session.hostSocketId)?.ws, {
     type: "pocket_player_reconnected",
@@ -488,6 +538,12 @@ function handleControllerInput(socket, msg) {
   const player = session.players.get(controller.slot) || {};
 
   const input = msg.input || {};
+
+  // Movement comes many times a second, so it goes on without the identity a press carries.
+  if (input.control === "motion") {
+    return safeSend(sockets.get(session.hostSocketId)?.ws, { type: "pocket_input", playerSlot: controller.slot, input });
+  }
+
   const wantsProfileUpdate = String(input?.control || "") === "profile_update";
   const displayNameOverride = String(msg.displayName || "").trim();
   const avatarPathOverride = String(msg.avatarPath || "").trim();
@@ -879,6 +935,15 @@ function handleMessage(socket, msg) {
       break;
     case "controller_reconnect":
       handleControllerReconnect(socket, msg);
+      break;
+    case "host_game":
+      handleHostGame(socket, msg);
+      break;
+    case "host_signal":
+      handleHostSignal(socket, msg);
+      break;
+    case "controller_signal":
+      handleControllerSignal(socket, msg);
       break;
     case "controller_input":
       handleControllerInput(socket, msg);
